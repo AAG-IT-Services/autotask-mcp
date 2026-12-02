@@ -26,6 +26,7 @@ import { EnvironmentConfig, parseCredentialsFromHeaders, GatewayCredentials, get
 import { AutotaskResourceHandler } from '../handlers/resource.handler.js';
 import { AutotaskToolHandler } from '../handlers/tool.handler.js';
 import { registerPromptHandlers } from './prompts.js';
+import { buildTierPolicy, checkToolAccess, isToolListed, NO_TIER_POLICY, TierPolicy } from '../access-tiers.js';
 import {
   verifyS2sHeader,
   S2S_HEADER,
@@ -101,6 +102,13 @@ export class AutotaskMcpServer {
     const allowEnvImpersonationHeader = opts.allowEnvImpersonationHeader ?? true;
     const trustActingUserEmail = opts.trustActingUserEmail ?? false;
     return (ctx) => {
+      // AAG access tiers: the gateway's X-AAG-Access-Tier header, trusted only after S2S verification.
+      const tierPolicy = buildTierPolicy(
+        ctx.requestInfo
+          ? (Object.fromEntries(ctx.requestInfo.headers) as Record<string, string | undefined>)
+          : undefined,
+        trustActingUserEmail
+      );
       let credentials: GatewayCredentials | undefined;
       if (isGatewayMode && ctx.requestInfo) {
         credentials = parseCredentialsFromHeaders(
@@ -117,10 +125,10 @@ export class AutotaskMcpServer {
           this.logger
         ).impersonationResourceId;
         if (impersonationResourceId !== undefined) {
-          return this.createRequestServer(this.envCredentialsWithImpersonation(impersonationResourceId));
+          return this.createRequestServer(this.envCredentialsWithImpersonation(impersonationResourceId), { tierPolicy });
         }
       }
-      return this.createRequestServer(credentials);
+      return this.createRequestServer(credentials, { tierPolicy });
     };
   }
 
@@ -134,6 +142,7 @@ export class AutotaskMcpServer {
   private createFreshServer(
     perRequestToolHandler?: AutotaskToolHandler,
     perRequestResourceHandler?: AutotaskResourceHandler,
+    tierPolicy: TierPolicy = NO_TIER_POLICY,
   ): Server {
     const server = new Server(
       {
@@ -170,7 +179,7 @@ export class AutotaskMcpServer {
 
     const toolHandler = perRequestToolHandler ?? this.toolHandler;
     const resourceHandler = perRequestResourceHandler ?? this.resourceHandler;
-    this.setupHandlers(server, toolHandler, resourceHandler);
+    this.setupHandlers(server, toolHandler, resourceHandler, tierPolicy);
     toolHandler.setServer(server);
 
     return server;
@@ -236,7 +245,8 @@ export class AutotaskMcpServer {
    * triple, an isolated per-request service + handlers are created; otherwise
    * the default (env-configured) handlers are used.
    */
-  public createRequestServer(credentials?: GatewayCredentials): Server {
+  public createRequestServer(credentials?: GatewayCredentials, options?: { tierPolicy?: TierPolicy }): Server {
+    const tierPolicy = options?.tierPolicy ?? NO_TIER_POLICY;
     if (
       credentials &&
       credentials.username &&
@@ -245,9 +255,9 @@ export class AutotaskMcpServer {
     ) {
       const { toolHandler, resourceHandler } =
         this.buildPerRequestHandlers(credentials);
-      return this.createFreshServer(toolHandler, resourceHandler);
+      return this.createFreshServer(toolHandler, resourceHandler, tierPolicy);
     }
-    return this.createFreshServer();
+    return this.createFreshServer(undefined, undefined, tierPolicy);
   }
 
   /**
@@ -257,6 +267,7 @@ export class AutotaskMcpServer {
     server: Server,
     toolHandler: AutotaskToolHandler,
     resourceHandler: AutotaskResourceHandler,
+    tierPolicy: TierPolicy = NO_TIER_POLICY,
   ): void {
     this.logger.info('Setting up MCP request handlers...');
 
@@ -295,7 +306,8 @@ export class AutotaskMcpServer {
       try {
         this.logger.debug('Handling list tools request');
         const tools = await toolHandler.listTools();
-        return { tools };
+        // Only list the tools this caller is allowed to run.
+        return { tools: tools.filter((t) => isToolListed(t.name, tierPolicy)) };
       } catch (error) {
         this.logger.error('Failed to list tools:', error);
         throw new ProtocolError(
@@ -309,6 +321,11 @@ export class AutotaskMcpServer {
     server.setRequestHandler('tools/call', async (request) => {
       try {
         this.logger.debug(`Handling tool call: ${request.params.name}`);
+        // Refuse before anything else (including wrapped calls through autotask_execute_tool).
+        const denied = checkToolAccess(request.params.name, request.params.arguments, tierPolicy);
+        if (denied) {
+          return { content: [{ type: 'text', text: denied }], isError: true };
+        }
         const result = await toolHandler.callTool(
           request.params.name,
           request.params.arguments || {}
